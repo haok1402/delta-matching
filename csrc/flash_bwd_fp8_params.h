@@ -54,7 +54,7 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     float* dq_acc_ptr;
     int64_t dqa_row_stride, dqa_head_stride;
     int dq_acc_mode;
-    bool fold_gqa;     // Write dense (batch, KV head, key, dim) dK and dV.
+    bool gqa_fp32_output;  // Diagnostic output before the final BF16 round.
     bool kv_psi_only;  // Keep the realized tile scales, skip dS stores and pass 2.
 };
 

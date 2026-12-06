@@ -25,7 +25,7 @@ namespace flash {
 
 using namespace cute;
 
-template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_, bool FoldGqa = false>
+template <class CollectiveMainloop_, class CollectiveEpilogue_, class TileScheduler_>
 class FlashAttnBwdSm90Fp8V10 {
 
 public:
@@ -356,13 +356,7 @@ public:
                         params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                         smem_pipe_read, smem_pipe_read_do, smem_pipe_read_qt, smem_pipe_read_dot,
                         tdKrdK, tdVrdV, threadIdx.x - NumCopyThreads, work_idx, block_coord, shared_storage);
-                    if constexpr (FoldGqa) {
-                        if (!tile_valid) {
-                            clear(tdKrdK);
-                            clear(tdVrdV);
-                        }
-                        epilogue.stage(tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV, threadIdx.x - NumCopyThreads);
-                    } else if (tile_valid) {
+                    if (tile_valid) {
                         epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
                                        threadIdx.x - NumCopyThreads, block_coord);
                     } else {
@@ -371,21 +365,9 @@ public:
                 }
 
             }
-            if constexpr (!DeltaPass0 && !FoldGqa) { epilogue.store_tail(); }
+            if constexpr (!DeltaPass0) { epilogue.store_tail(); }
         }
 
-        if constexpr (FoldGqa) {
-            // Every cluster CTA must publish its BF16 tile before any peer
-            // reads, and must stay alive until the last distributed read.
-            cute::cluster_sync();
-            if (threadIdx.x >= NumCopyThreads) {
-                auto work = scheduler.template get_initial_work<false>(params.scheduler);
-                auto [n_block, bidh, bidb, split] = work.get_block_coord(params.scheduler);
-                epilogue.fold(params.epilogue, shared_storage, threadIdx.x - NumCopyThreads,
-                              n_block, bidh / cute::cluster_shape().x, bidb);
-            }
-            cute::cluster_sync();
-        }
     }
 
 };

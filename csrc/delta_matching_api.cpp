@@ -285,7 +285,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     at::Tensor dk_out = at::Tensor(),
     at::Tensor dv_out = at::Tensor(),
     at::Tensor* psi_out = nullptr,
-    bool fold_gqa = false
+    bool fold_gqa = false,
+    bool gqa_fp32_output = false
 ) {
     c10::cuda::CUDAGuard device_guard(q8.device());
     bool const ring = dq_acc.defined();
@@ -336,7 +337,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     TORCH_CHECK(fp11_hd_supported(head_size), "delta_matching bwd: head_dim must be 256 (or 128 in a Delta-Matching-128 build)");
     if (fold_gqa) {
         int const ratio = num_heads / num_heads_k;
-        TORCH_CHECK(head_size == 256 && (ratio == 8 || ratio == 16),
+        TORCH_CHECK(head_size == 256 && (ratio == 8 || ratio == 16 || (gqa_fp32_output && ratio == 1)),
                     "delta_matching bwd_fp8_t_gqa: requires head_dim 256 and GQA ratio 8 or 16");
     }
     int const kbn = fp11_bwd_block_n(head_size);   // ## Delta-Matching-128: pass-1 key block (64 at d256, 128 at hd128)
@@ -368,11 +369,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     at::Tensor dq = dq_out.defined() ? dq_out
                   : (ring || psi_out != nullptr) ? torch::empty({1, 1, 1, 1}, opts.dtype(at::kBFloat16))
                          : torch::empty({batch_size, seqlen_q, num_heads, head_size}, opts.dtype(at::kBFloat16));
-    int const kv_outer = fold_gqa ? num_heads_k : seqlen_k;
-    int const kv_inner = fold_gqa ? seqlen_k : num_heads;
-    at::Tensor dk = dk_out.defined() ? dk_out
-                    : torch::empty({batch_size, kv_outer, kv_inner, head_size}, opts.dtype(at::kBFloat16));
-    at::Tensor dv = dv_out.defined() ? dv_out : torch::empty_like(dk);
+    at::Tensor dk, dv, dkv_accum;
+    if (fold_gqa) {
+        // Stack K and V so the zeroing and conversion each use one launch.
+        int64_t const dkv_shape[] = {2, batch_size, num_heads_k, seqlen_k, head_size};
+        dkv_accum = torch::zeros(dkv_shape, opts.dtype(at::kFloat));
+        auto dkv = torch::empty(dkv_shape, opts.dtype(gqa_fp32_output ? at::kFloat : at::kBFloat16));
+        dk = dkv.select(0, 0);
+        dv = dkv.select(0, 1);
+    } else {
+        dk = dk_out.defined() ? dk_out : torch::empty({batch_size, seqlen_k, num_heads, head_size}, opts.dtype(at::kBFloat16));
+        dv = dv_out.defined() ? dv_out : torch::empty_like(dk);
+    }
     // Dummy dq_accum: the split backward has no cross-CTA dQ reduction; the
     // pointer is never dereferenced (plumbing only).
     at::Tensor dq_accum = torch::empty({4}, opts.dtype(at::kFloat));
@@ -442,7 +450,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     int const kv_head_dim = fold_gqa ? 1 : 2;
     params.dk_row_stride = dk.stride(kv_row_dim); params.dk_head_stride = dk.stride(kv_head_dim); params.dk_batch_stride = dk.stride(0);
     params.dv_row_stride = dv.stride(kv_row_dim); params.dv_head_stride = dv.stride(kv_head_dim); params.dv_batch_stride = dv.stride(0);
-    params.fold_gqa = fold_gqa;
+    if (fold_gqa) {
+        params.dk_accum_ptr = dkv_accum.data_ptr<float>();
+        params.dv_accum_ptr = dkv_accum.data_ptr<float>() + dk.numel();
+        params.gqa_fp32_output = gqa_fp32_output;
+    }
     params.dq_accum_ptr = dq_accum.data_ptr();
     params.softmax_lse_ptr = lse.data_ptr();
     params.softmax_lse_log2_ptr = lse_log2.data_ptr();
@@ -575,7 +587,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8(
 
 // ## FP11-M17 GT: the core op on pre-made twins (the L0 accounting op; the
 // twins are quantizer outputs like kt8).  At GT=0 the twins are ignored.
-template <bool FoldGqa>
 std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_t(
     at::Tensor dout8, at::Tensor q8, at::Tensor k8, at::Tensor v8,
     at::Tensor lse, at::Tensor delta, at::Tensor kt8, at::Tensor qt8, at::Tensor dot8,
@@ -584,7 +595,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_t(
 ) {
     return bwd_fp8_core(dout8, q8, k8, v8, lse, delta, kt8, qt8, dot8, q8s, k8s, v8s,
                         do8s, softmax_scale, is_causal,
-                        nullptr, nullptr, nullptr, {}, {}, {}, 0, {}, {}, {}, {}, nullptr, FoldGqa);
+                        nullptr, nullptr, nullptr, {}, {}, {}, 0, {}, {}, {}, {}, nullptr);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_t_gqa(
+    at::Tensor dout8, at::Tensor q8, at::Tensor k8, at::Tensor v8,
+    at::Tensor lse, at::Tensor delta, at::Tensor kt8, at::Tensor qt8, at::Tensor dot8,
+    at::Tensor q8s, at::Tensor k8s, at::Tensor v8s, at::Tensor do8s,
+    double softmax_scale, bool is_causal, bool fp32_output
+) {
+    return bwd_fp8_core(dout8, q8, k8, v8, lse, delta, kt8, qt8, dot8, q8s, k8s, v8s,
+                        do8s, softmax_scale, is_causal,
+                        nullptr, nullptr, nullptr, {}, {}, {}, 0, {}, {}, {}, {}, nullptr, true, fp32_output);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_kv_psi(
@@ -928,7 +950,7 @@ TORCH_LIBRARY(delta_matching, m) {
           " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
     m.def("bwd_fp8_t_gqa(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor kt8, Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
-          " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
+          " float softmax_scale, bool is_causal, bool fp32_output=False) -> (Tensor, Tensor, Tensor)");
     m.def("bwd_fp8_kv_psi(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
           " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
@@ -973,8 +995,8 @@ TORCH_LIBRARY_IMPL(delta_matching, CUDA, m) {
     m.impl("bwd_fp8", &bwd_fp8);
     m.impl("delta_fp8", &delta_fp8);
     m.impl("delta_fp8_parts", &delta_fp8_parts);
-    m.impl("bwd_fp8_t", &bwd_fp8_t<false>);
-    m.impl("bwd_fp8_t_gqa", &bwd_fp8_t<true>);
+    m.impl("bwd_fp8_t", &bwd_fp8_t);
+    m.impl("bwd_fp8_t_gqa", &bwd_fp8_t_gqa);
     m.impl("bwd_fp8_kv_psi", &bwd_fp8_kv_psi);
     m.impl("bwd_fp8_tw", &bwd_fp8_tw);   // ## WS
     m.impl("bwd_fp8_g", &bwd_fp8_g);

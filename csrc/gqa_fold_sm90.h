@@ -2,8 +2,53 @@
 
 #include "cuda_check.h"
 #include "flash_bwd_postprocess_kernel.h"
+#include "epilogue_bwd.hpp"
+#include "copy_sm90_bulk_reduce.hpp"
 
 namespace flash {
+
+template <class TileShape, class ArchTag, int Threads>
+struct GqaFoldFp32Epilogue : CollectiveEpilogueBwdGQA<TileShape, float, ArchTag, Threads, false, false> {
+    using Base = CollectiveEpilogueBwdGQA<TileShape, float, ArchTag, Threads, false, false>;
+    using typename Base::Params;
+    static constexpr int kElements = Base::kBlockN * Base::kHeadDim;
+    static constexpr int kBytes = kElements * sizeof(float);
+
+    struct TensorStorage : cute::aligned_struct<1024> {
+        cute::array_aligned<float, kElements, 1024> dk;
+        cute::array_aligned<float, kElements, 1024> dv;
+    };
+
+    template <class Storage, class Fragment, class TiledMma>
+    CUTLASS_DEVICE void store(Params const& params, Fragment const& dk, Fragment const& dv,
+                              Storage& storage, TiledMma, int thread,
+                              cute::tuple<int32_t, int32_t, int32_t> const& coord) {
+        auto& tile = storage.tensors.epilogue;
+        auto sk = cute::make_tensor(cute::make_smem_ptr(tile.dk.data()), typename Base::SmemLayoutdKVaccum{});
+        auto sv = cute::make_tensor(cute::make_smem_ptr(tile.dv.data()), typename Base::SmemLayoutdKVaccum{});
+        auto copy = typename Base::R2STiledCopydKVaccum{};
+        auto slice = copy.get_thread_slice(thread);
+        auto ks = slice.partition_D(sk);
+        auto vs = slice.partition_D(sv);
+        // Mainloop operands and reduction tiles reuse shared memory.
+        flash::named_barrier_sync(Threads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+        cute::copy(copy, slice.retile_S(dk), ks);
+        cute::copy(copy, slice.retile_S(dv), vs);
+        cutlass::arch::fence_view_async_shared();
+        flash::named_barrier_sync(Threads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
+        if (thread == 0) {
+            auto [n, h, b] = coord;
+            int kh = params.qhead_per_khead_divmod.divide(h);
+            int64_t idx = ((int64_t(b) * cute::get<1>(params.shape_dKaccum) + kh)
+                           * cute::get<0>(params.shape_dKaccum)) + n * kElements;
+            constexpr auto hint = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_LAST);
+            cute::SM90_BULK_REDUCE_ADD::copy(tile.dk.data(), params.ptr_dKaccum + idx, kBytes, hint);
+            cute::SM90_BULK_REDUCE_ADD::copy(tile.dv.data(), params.ptr_dVaccum + idx, kBytes, hint);
+            cute::tma_store_arrive();
+            cute::tma_store_wait<0>();
+        }
+    }
+};
 
 template <class Epilogue, class TiledMma>
 __global__ void gqa_fold_float_output(float const* accum, float* output, int heads, int seq) {

@@ -204,8 +204,7 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         false /*SdP_swapAB*/, true /*dKV_swapAB*/, true /*dQ_swapAB*/,
         2 /*NumMmaWarpGroups*/, 1, 1, 1, false /*V_in_regs*/>;
     using CollectiveEpilogue = std::conditional_t<FoldGqa,
-        flash::CollectiveEpilogueBwdGQA<TileShape_MNK, ElementAccum, ArchTag,
-            CollectiveMainloop::NumMmaThreads, false /*Varlen*/, false /*Deterministic*/>,
+        flash::GqaFoldFp32Epilogue<TileShape_MNK, ArchTag, CollectiveMainloop::NumMmaThreads>,
         flash::CollectiveEpilogueBwd<TileShape_MNK, ElementOut, ArchTag,
             CollectiveMainloop::NumMmaThreads, false /*Varlen*/, true /*dKV_swapAB*/, 2>>;
     using Scheduler = std::conditional_t<

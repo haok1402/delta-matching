@@ -19,6 +19,7 @@
 #include "mainloop_bwd_sm90_fp8v10.hpp"
 #include "epilogue_bwd.hpp"
 #include "flash_bwd_kernel_sm90_fp8v10.h"
+#include "gqa_fold_sm90.h"
 
 #include "flash_bwd_fp8_params.h"
 #include "fq8_dq_pass2.h"
@@ -210,9 +211,6 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         flash::SingleTileBwdLPTScheduler<false /*Varlen*/, kBlockN, false /*SPT*/>,
         flash::SingleTileScheduler<false /*Varlen*/, false /*Split*/, false /*PackGQA*/, kBlockN>
     >;
-    using AttnKernel = flash::enable_sm90<flash::FlashAttnBwdSm90Fp8V10<
-        CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
-
     typename CollectiveMainloop::Arguments mainloop_args {
         static_cast<Element const*>(params.q_ptr),
         {seqlen_q, params.d, params.h, params.b},  // shape_Q
@@ -260,12 +258,13 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         params.dlt_part_ptr, params.dbg_rows_ptr, params.dbg_rowsabs_ptr,
         params.dbg_cks_ptr, params.kv_psi_only
     };
+    int const output_heads = params.fold_gqa ? params.h_k : params.h;
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.dk_ptr),
-        {seqlen_k, params.d, params.h, params.b},  // shape_dK
+        {seqlen_k, params.d, output_heads, params.b},  // shape_dK
         {params.dk_row_stride, _1{}, params.dk_head_stride, params.dk_batch_stride},
         static_cast<ElementOut*>(params.dv_ptr),
-        {seqlen_k, params.dv, params.h, params.b},
+        {seqlen_k, params.dv, output_heads, params.b},
         {params.dv_row_stride, _1{}, params.dv_head_stride, params.dv_batch_stride},
         params.b,
         params.h,
@@ -287,24 +286,53 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
 
     int device;
     cudaGetDevice(&device);
-    typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
-        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
-    });
-
-    dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
-    dim3 block_dims = AttnKernel::get_block_shape();
-    int smem_size = AttnKernel::SharedStorageSize;
-    if (smem_size >= 48 * 1024) {
-        CHECK_CUDA(cudaFuncSetAttribute(cutlass::device_kernel<AttnKernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    }
-    if (std::getenv("DM_DEBUG")) {
-        fprintf(stderr, "[delta_matching] smem_size=%d grid=(%d,%d,%d) block=(%d,%d,%d)\n",
-                smem_size, grid_dims.x, grid_dims.y, grid_dims.z, block_dims.x, block_dims.y, block_dims.z);
-    }
-    CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
-    if (std::getenv("DM_DEBUG")) {
-        cudaError_t e_ = cudaGetLastError();
-        fprintf(stderr, "[delta_matching] post-launch cudaGetLastError: %s\n", cudaGetErrorString(e_));
+    auto launch_pass1 = [&]<bool FoldGqa>() {
+        using Epilogue = std::conditional_t<FoldGqa, flash::GqaFoldEpilogueSm90<CollectiveEpilogue>, CollectiveEpilogue>;
+        using Pass1Scheduler = std::conditional_t<FoldGqa, flash::GqaFoldScheduler<kBlockN>, Scheduler>;
+        using AttnKernel = flash::enable_sm90<flash::FlashAttnBwdSm90Fp8V10<
+            CollectiveMainloop, Epilogue, Pass1Scheduler, FoldGqa>>;
+        auto kernel_params = AttnKernel::to_underlying_arguments({
+            mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
+        });
+        dim3 grid = AttnKernel::get_grid_shape(kernel_params);
+        dim3 block = AttnKernel::get_block_shape();
+        int smem = AttnKernel::SharedStorageSize;
+        auto kernel = cutlass::device_kernel<AttnKernel>;
+        if (smem >= 48 * 1024) {
+            CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+        }
+        if (std::getenv("DM_DEBUG")) {
+            fprintf(stderr, "[delta_matching] smem_size=%d grid=(%d,%d,%d) block=(%d,%d,%d)\n",
+                    smem, grid.x, grid.y, grid.z, block.x, block.y, block.z);
+        }
+        if constexpr (FoldGqa) {
+            unsigned int group = params.h / params.h_k;
+            if (group > 8) {
+                CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+            }
+            cudaLaunchAttribute cluster{};
+            cluster.id = cudaLaunchAttributeClusterDimension;
+            cluster.val.clusterDim = {group, 1, 1};
+            cudaLaunchConfig_t config{};
+            config.gridDim = grid;
+            config.blockDim = block;
+            config.dynamicSmemBytes = smem;
+            config.stream = stream;
+            config.attrs = &cluster;
+            config.numAttrs = 1;
+            CHECK_CUDA(cudaLaunchKernelEx(&config, kernel, kernel_params));
+        } else {
+            CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid, block, smem, stream, kernel_params, false));
+        }
+    };
+    if constexpr (kHeadDim == 256) {
+        if (params.fold_gqa) {
+            launch_pass1.template operator()<true>();
+        } else {
+            launch_pass1.template operator()<false>();
+        }
+    } else {
+        launch_pass1.template operator()<false>();
     }
 
     // ## V10 (split bwd): pass 2 = the block-scaled dQ GEMM over the dS8
